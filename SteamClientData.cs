@@ -38,7 +38,7 @@ internal static class SteamClientData
                 {
                     var shardDirectory = Path.Join(steamLocation, "appcache", "appinfo");
 
-                    if (Directory.Exists(shardDirectory))
+                    if (Directory.Exists(shardDirectory) && Directory.GetFiles(shardDirectory, "appinfo_*.vdf").Length > 0)
                     {
                         ReadAppInfoShards(table, payload, shardDirectory);
                     }
