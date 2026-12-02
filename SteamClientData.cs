@@ -36,7 +36,16 @@ internal static class SteamClientData
 
                 try
                 {
-                    ReadAppInfo(table, payload, Path.Join(steamLocation, "appcache", "appinfo.vdf"));
+                    var shardDirectory = Path.Join(steamLocation, "appcache", "appinfo");
+
+                    if (Directory.Exists(shardDirectory) && Directory.GetFiles(shardDirectory, "appinfo_*.vdf").Length > 0)
+                    {
+                        ReadAppInfoShards(table, payload, shardDirectory);
+                    }
+                    else
+                    {
+                        ReadAppInfo(table, payload, Path.Join(steamLocation, "appcache", "appinfo.vdf"));
+                    }
                 }
                 catch (Exception e)
                 {
@@ -109,6 +118,97 @@ internal static class SteamClientData
         } while (true);
 
         table.AddRow($"Got {payload.Apps.Count} app tokens from appinfo.vdf");
+    }
+
+    // Newer Steam clients split the app info cache into appcache/appinfo/appinfo_XX.vdf shards.
+    // Each shard has a 44 byte header followed by an index of variable-size entries containing the app token.
+    private static void ReadAppInfoShards(Table table, Payload payload, string directory)
+    {
+        const uint ShardMagic = 0x07_56_44_2A;
+        const int HeaderSize = 44;
+        const int EntryHeaderSize = 16;
+
+        var files = Directory.GetFiles(directory, "appinfo_*.vdf");
+
+        if (files.Length == 0)
+        {
+            throw new InvalidDataException("No appinfo shard files found");
+        }
+
+        foreach (var file in files)
+        {
+            var name = Path.GetFileName(file);
+
+            using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new BinaryReader(fs);
+
+            if (fs.Length < HeaderSize)
+            {
+                throw new InvalidDataException($"Truncated appinfo shard {name}");
+            }
+
+            var magic = reader.ReadUInt32();
+
+            if (magic != ShardMagic)
+            {
+                throw new InvalidDataException($"Unknown appinfo shard magic in {name}: {magic:X}");
+            }
+
+            fs.Position = 16;
+            var entryCount = reader.ReadUInt32();
+            var indexSize = reader.ReadUInt32();
+            var indexEnd = HeaderSize + (long)indexSize;
+
+            if (indexEnd > fs.Length)
+            {
+                throw new InvalidDataException($"Corrupt appinfo shard index in {name}");
+            }
+
+            fs.Position = HeaderSize;
+
+            for (var i = 0; i < entryCount; i++)
+            {
+                if (fs.Position + EntryHeaderSize > indexEnd)
+                {
+                    throw new InvalidDataException($"Truncated appinfo shard index in {name}");
+                }
+
+                var appid = reader.ReadUInt32();
+                fs.Position += 8; // dataOffset + dataSize
+                var metaSize = reader.ReadUInt32();
+                var nextEntry = fs.Position + metaSize;
+
+                if (nextEntry > indexEnd)
+                {
+                    throw new InvalidDataException($"Appinfo shard entry out of bounds in {name}");
+                }
+
+                if (metaSize >= 16)
+                {
+                    fs.Position += 8; // changeNumber + lastUpdated
+                    var token = reader.ReadUInt64();
+
+                    if (token > 0)
+                    {
+                        payload.Apps[appid.ToString(CultureInfo.InvariantCulture)] = token.ToString(CultureInfo.InvariantCulture);
+                    }
+                }
+
+                fs.Position = nextEntry;
+            }
+
+            if (fs.Position != indexEnd)
+            {
+                throw new InvalidDataException($"Appinfo shard index size mismatch in {name}");
+            }
+        }
+
+        if (files.Length != 256)
+        {
+            table.AddRow(new Text($"Expected 256 appinfo shards but found {files.Length}", new Style(Color.Yellow)));
+        }
+
+        table.AddRow($"Got {payload.Apps.Count} app tokens from {files.Length} appinfo shards");
     }
 
     private static void ReadPackageInfo(Table table, Payload payload, string filename)
